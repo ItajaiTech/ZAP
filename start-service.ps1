@@ -1,6 +1,12 @@
 ﻿$zapDir = "c:\ZAP"
 Set-Location $zapDir
 
+# Reuse the Windows user token when started at logon or from an old shell.
+$savedZapLabelToken = [Environment]::GetEnvironmentVariable('ZAP_ML_LABEL_TOKEN', 'User')
+if ($savedZapLabelToken -match '^[A-Za-z0-9_-]{32,128}$') {
+    $env:ZAP_ML_LABEL_TOKEN = $savedZapLabelToken
+}
+
 # Aguardar inicializacao do Windows
 Start-Sleep -Seconds 20
 

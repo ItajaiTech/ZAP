@@ -2,10 +2,12 @@
 // e rotas de logout/reset-qr movidas para depois da criação do app
 const fs = require("fs");
 const path = require("path");
+const { createHash, timingSafeEqual } = require("crypto");
 const { execFileSync } = require("child_process");
 const express = require("express");
 const qrcode = require("qrcode-terminal");
 const QRCode = require("qrcode");
+require("./media-compat").install();
 const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
 
 const app = express();
@@ -247,8 +249,9 @@ async function processQueue() {
             telefone: item.telefone,
             chatId: item.chatId,
             protocolo: item.protocolo,
-            aviso: "Falha ao carregar imagem, enviando somente texto: " + imgErr.message
+            aviso: "Falha ao enviar imagem: " + imgErr.message
           });
+          throw imgErr;
         }
       }
 
@@ -418,14 +421,25 @@ app.get("/grupos", async (_req, res) => {
     return res.status(503).json({ ok: false, erro: "WhatsApp nao conectado." });
   }
   try {
-    const chats = await waClient.getChats();
-    const grupos = chats
-      .filter((c) => c.isGroup)
-      .map((c) => ({ id: c.id._serialized, nome: c.name, participantes: c.participants?.length || 0 }))
-      .sort((a, b) => a.nome.localeCompare(b.nome));
+    // getChats refreshes metadata for every conversation. Group IDs only
+    // require the chat collection already loaded by the connected session.
+    const grupos = await waClient.pupPage.evaluate(() => {
+      const collection = window.require("WAWebCollections").Chat;
+      return collection.getModelsArray().flatMap((chat) => {
+        const id = chat.id?._serialized;
+        if (typeof id !== "string" || !id.endsWith("@g.us")) return [];
+        return [{
+          id,
+          nome: chat.name || chat.groupMetadata?.subject || id,
+          participantes: chat.groupMetadata?.participants?.length || 0
+        }];
+      });
+    });
+    grupos.sort((a, b) => a.nome.localeCompare(b.nome, "pt-BR"));
     return res.json({ ok: true, total: grupos.length, grupos });
   } catch (err) {
-    return res.status(500).json({ ok: false, erro: err.message });
+    writeLog("wa-groups-error", { erro: err.message });
+    return res.status(500).json({ ok: false, erro: "Não foi possível consultar os grupos da sessão do WhatsApp." });
   }
 });
 
@@ -440,6 +454,70 @@ app.get("/", (_req, res) => {
       enviarRma: "POST /enviar-rma"
     }
   });
+});
+
+app.post("/enviar-etiqueta-ml", async (req, res) => {
+  const token = process.env.ZAP_ML_LABEL_TOKEN;
+  const digest = (value) => createHash("sha256").update(value).digest();
+  if (!token || !timingSafeEqual(digest(req.get("Authorization") || ""), digest(`Bearer ${token}`))) {
+    return res.status(401).json({ ok: false });
+  }
+  if (!waReady) return res.status(503).json({ ok: false });
+  const { grupo_id, envio_id, pdf } = req.body || {};
+  if (typeof grupo_id !== "string" || !/^\d+(?:-\d+)?@g\.us$/.test(grupo_id) ||
+      typeof envio_id !== "string" || !/^\d{1,24}$/.test(envio_id) ||
+      typeof pdf !== "string" || pdf.length > Math.ceil(5 * 1024 * 1024 / 3) * 4) {
+    return res.status(400).json({ ok: false });
+  }
+  const bytes = Buffer.from(pdf, "base64");
+  if (bytes.length > 5 * 1024 * 1024 || bytes.subarray(0, 5).toString() !== "%PDF-" || bytes.toString("base64") !== pdf) {
+    return res.status(400).json({ ok: false });
+  }
+  try {
+    const groupExists = await waClient.pupPage.evaluate((groupId) => {
+      return window.require("WAWebCollections").Chat.getModelsArray()
+        .some((chat) => chat.id?._serialized === groupId);
+    }, grupo_id);
+    if (!groupExists) return res.status(404).json({ ok: false });
+    const filename = `etiqueta-ml-${envio_id}.pdf`;
+    const media = new MessageMedia("application/pdf", pdf, filename);
+    const startedAt = Math.floor(Date.now() / 1000);
+    let message;
+    try {
+      message = await waClient.sendMessage(grupo_id, media, {
+        sendMediaAsDocument: true,
+        sendSeen: false,
+        waitUntilMsgSent: true
+      });
+    } catch (err) {
+      writeLog("wa-label-send-result-error", { erro: err.message });
+    }
+    if (!message?.id?._serialized) {
+      // WhatsApp can deliver the document while the library loses its return
+      // model. Confirm the outgoing document from the group's message store.
+      const confirmed = await waClient.pupPage.evaluate(async (groupId, expectedName, since) => {
+        const chats = window.require("WAWebCollections").Chat;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          const group = chats.getModelsArray().find((chat) => chat.id?._serialized === groupId);
+          const match = group?.msgs?.getModelsArray().some((entry) =>
+            entry.id?.fromMe === true && entry.type === "document" &&
+            entry.filename === expectedName && entry.t >= since && entry.ack >= 1
+          );
+          if (match) return true;
+          await new Promise((resolve) => setTimeout(resolve, 500));
+        }
+        return false;
+      }, grupo_id, filename, startedAt);
+      if (!confirmed) {
+        writeLog("wa-label-unconfirmed", { envio_id });
+        return res.status(502).json({ ok: false });
+      }
+    }
+    return res.json({ ok: true });
+  } catch (err) {
+    writeLog("wa-label-send-error", { erro: err.message });
+    return res.status(502).json({ ok: false });
+  }
 });
 
 app.post("/enviar-rma", async (req, res) => {
