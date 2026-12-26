@@ -5,12 +5,19 @@ const path = require("path");
 const { createHash, timingSafeEqual } = require("crypto");
 const { execFileSync } = require("child_process");
 const express = require("express");
-const qrcode = require("qrcode-terminal");
 const QRCode = require("qrcode");
 require("./media-compat").install();
 const { Client, LocalAuth, MessageMedia } = require("whatsapp-web.js");
 
 const app = express();
+// Pairing and session controls must never be served through the public proxy.
+app.use(["/sync", "/sync-data", "/logout", "/reset-qr"], (req, res, next) => {
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress)
+      || req.headers["x-forwarded-for"] || !/^(localhost|127\.0\.0\.1):8787$/i.test(req.headers.host || "")
+      || (req.headers.origin && req.headers.origin !== "http://" + req.headers.host)) return res.sendStatus(403);
+  res.set("Cache-Control", "no-store");
+  next();
+});
 app.use(express.json({ limit: "15mb" }));
 
 const PORT = process.env.PORT || 8787;
@@ -586,7 +593,7 @@ app.post("/enviar-rma", async (req, res) => {
 waClient.on("qr", (qr) => {
   lastQrRaw = qr;
   console.log("\\nEscaneie o QR Code abaixo no WhatsApp:");
-  qrcode.generate(qr, { small: true });
+  console.log("Pareamento local: http://127.0.0.1:8787/sync");
 
   QRCode.toDataURL(qr, { width: 320, margin: 1 })
     .then((dataUrl) => {
@@ -666,6 +673,11 @@ process.on("uncaughtException", (error) => {
 });
 
 app.listen(PORT, () => {
+  try {
+    require("./fin-otp").start(waClient, () => waReady);
+  } catch {
+    console.error("Canal local FIN indisponivel.");
+  }
   console.log(`Servidor RMA WhatsApp ouvindo na porta ${PORT}`);
 });
 
