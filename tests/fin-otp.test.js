@@ -35,5 +35,10 @@ test("FIN: private signed messages, disconnected, invalid, replay and cooldown",
   assert.equal(await post(payload), 429);
   assert.equal(await post({...payload, nonce:crypto.randomBytes(16).toString("hex")}), 429);
   assert.equal(await post({...payload, phone:"554720000000",nonce:crypto.randomBytes(16).toString("hex")}), 200);
-  assert.equal(count, 2);
+  const next = {...payload, afterLogout:payload.nonce, nonce:crypto.randomBytes(16).toString("hex")};
+  assert.equal(await post(next, false), 403);
+  assert.equal(await post(next), 200);
+  assert.equal(await post(next), 429);
+  assert.equal(await post({...next, nonce:crypto.randomBytes(16).toString("hex")}), 429);
+  assert.equal(count, 3);
 });
